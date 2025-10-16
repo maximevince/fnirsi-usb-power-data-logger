@@ -61,6 +61,32 @@ class MeasurementData:
                 f"{self.dp_V:5.3f} {self.dn_V:5.3f} "
                 f"{self.temp_C_ema:6.3f} {self.energy_Ws:.6f} {self.capacity_As:.6f}")
 
+    @staticmethod
+    def average(measurements: list['MeasurementData']) -> 'MeasurementData':
+        """Compute average of a list of measurements."""
+        if not measurements:
+            raise ValueError("Cannot average empty list of measurements")
+
+        n = len(measurements)
+        avg_voltage = sum(m.voltage_V for m in measurements) / n
+        avg_current = sum(m.current_A for m in measurements) / n
+        avg_dp = sum(m.dp_V for m in measurements) / n
+        avg_dn = sum(m.dn_V for m in measurements) / n
+        avg_temp = sum(m.temp_C_ema for m in measurements) / n
+
+        # Use first timestamp and last (cumulative) energy/capacity
+        return MeasurementData(
+            timestamp=measurements[0].timestamp,
+            sample_in_packet=0,
+            voltage_V=avg_voltage,
+            current_A=avg_current,
+            dp_V=avg_dp,
+            dn_V=avg_dn,
+            temp_C_ema=avg_temp,
+            energy_Ws=measurements[-1].energy_Ws,
+            capacity_As=measurements[-1].capacity_As
+        )
+
 
 class USBMeter:
     """USB power meter device interface."""
@@ -396,14 +422,148 @@ def oneshot_mode(meter: USBMeter, crc_calculator, alpha: float):
             sys.exit(1)
 
 
+def sample_mode(meter: USBMeter, crc_calculator, alpha: float, num_samples: int, csv_output: bool = False):
+    """Collect a fixed number of samples then stop."""
+    time.sleep(0.1)
+    refresh = meter.get_refresh_interval()
+    continue_time = time.time() + refresh
+
+    if not csv_output:
+        print()  # Extra line so concatenation work better in gnuplot.
+        print("timestamp sample_in_packet voltage_V current_A dp_V dn_V temp_C_ema energy_Ws capacity_As")
+
+    collected = 0
+    while collected < num_samples:
+        try:
+            data = meter.read_packet()
+            measurements = meter.decode_packet(data, crc_calculator, alpha)
+
+            for measurement in measurements:
+                if collected >= num_samples:
+                    break
+                if csv_output:
+                    print(measurement.to_csv_line())
+                else:
+                    print(measurement.to_formatted_line())
+                collected += 1
+
+            if time.time() >= continue_time:
+                continue_time = time.time() + refresh
+                meter.continue_request()
+        except KeyboardInterrupt:
+            print(
+                "Terminating due to the keyboard interrupt, please wait until draining is complete …", file=sys.stderr
+            )
+            break
+
+    meter.drain()
+
+
+def duration_mode(meter: USBMeter, crc_calculator, alpha: float, duration_seconds: float, csv_output: bool = False):
+    """Collect samples for a fixed duration then stop."""
+    time.sleep(0.1)
+    refresh = meter.get_refresh_interval()
+    continue_time = time.time() + refresh
+    end_time = time.time() + duration_seconds
+
+    if not csv_output:
+        print()  # Extra line so concatenation work better in gnuplot.
+        print("timestamp sample_in_packet voltage_V current_A dp_V dn_V temp_C_ema energy_Ws capacity_As")
+
+    while time.time() < end_time:
+        try:
+            data = meter.read_packet()
+            measurements = meter.decode_packet(data, crc_calculator, alpha)
+
+            for measurement in measurements:
+                if time.time() >= end_time:
+                    break
+                if csv_output:
+                    print(measurement.to_csv_line())
+                else:
+                    print(measurement.to_formatted_line())
+
+            if time.time() >= continue_time:
+                continue_time = time.time() + refresh
+                meter.continue_request()
+        except KeyboardInterrupt:
+            print(
+                "Terminating due to the keyboard interrupt, please wait until draining is complete …", file=sys.stderr
+            )
+            break
+
+    meter.drain()
+
+
+def average_mode(meter: USBMeter, crc_calculator, alpha: float,
+                 num_samples: Optional[int] = None, duration_seconds: Optional[float] = None):
+    """Collect samples and output their average as CSV."""
+    if num_samples is None and duration_seconds is None:
+        raise ValueError("Must specify either num_samples or duration_seconds")
+    if num_samples is not None and duration_seconds is not None:
+        raise ValueError("Cannot specify both num_samples and duration_seconds")
+
+    time.sleep(0.1)
+    refresh = meter.get_refresh_interval()
+    continue_time = time.time() + refresh
+
+    measurements = []
+    end_time = time.time() + duration_seconds if duration_seconds else None
+
+    while True:
+        # Check stopping condition
+        if num_samples is not None and len(measurements) >= num_samples:
+            break
+        if end_time is not None and time.time() >= end_time:
+            break
+
+        try:
+            data = meter.read_packet()
+            packet_measurements = meter.decode_packet(data, crc_calculator, alpha)
+
+            for measurement in packet_measurements:
+                # Check again after each measurement
+                if num_samples is not None and len(measurements) >= num_samples:
+                    break
+                if end_time is not None and time.time() >= end_time:
+                    break
+                measurements.append(measurement)
+
+            if time.time() >= continue_time:
+                continue_time = time.time() + refresh
+                meter.continue_request()
+        except KeyboardInterrupt:
+            print("Interrupted, computing average of collected samples …", file=sys.stderr)
+            break
+
+    meter.drain()
+
+    if measurements:
+        avg = MeasurementData.average(measurements)
+        print(avg.to_csv_line())
+    else:
+        print("No measurements collected", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--crc", type=str2bool, help="Enable CRC checks", default=False)
     parser.add_argument("--verbose", type=str2bool, help="Show some extra initalization information", default=False)
     parser.add_argument("--alpha", type=float, help="Set temperature smoothing factor", default=0.9)
     parser.add_argument("--oneshot", action="store_true", help="Take a single measurement and output as CSV line to stdout")
+    parser.add_argument("--samples", type=int, metavar="N", help="Collect exactly N samples then stop")
+    parser.add_argument("--duration", type=float, metavar="SECONDS", help="Collect samples for SECONDS seconds then stop")
+    parser.add_argument("--average-samples", type=int, metavar="N", help="Collect N samples and output their average as CSV")
+    parser.add_argument("--average-duration", type=float, metavar="SECONDS", help="Collect samples for SECONDS seconds and output their average as CSV")
     parser.add_argument("--csv", action="store_true", help="Output measurements in CSV format")
     args = parser.parse_args()
+
+    # Validate mutually exclusive modes
+    modes = [args.oneshot, args.samples is not None, args.duration is not None,
+             args.average_samples is not None, args.average_duration is not None]
+    if sum(modes) > 1:
+        parser.error("Only one of --oneshot, --samples, --duration, --average-samples, --average-duration can be specified")
 
     # Setup CRC if requested
     crc_calculator = None
@@ -426,6 +586,14 @@ def main():
     # Run in appropriate mode
     if args.oneshot:
         oneshot_mode(meter, crc_calculator, args.alpha)
+    elif args.samples is not None:
+        sample_mode(meter, crc_calculator, args.alpha, args.samples, csv_output=args.csv)
+    elif args.duration is not None:
+        duration_mode(meter, crc_calculator, args.alpha, args.duration, csv_output=args.csv)
+    elif args.average_samples is not None:
+        average_mode(meter, crc_calculator, args.alpha, num_samples=args.average_samples)
+    elif args.average_duration is not None:
+        average_mode(meter, crc_calculator, args.alpha, duration_seconds=args.average_duration)
     else:
         continuous_mode(meter, crc_calculator, args.alpha, csv_output=args.csv)
 
